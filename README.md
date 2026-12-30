@@ -1,6 +1,6 @@
 # DP-ST-GCN for interaction-aware skeleton-based action recognition
 
-Companion guide for PeerJ manuscript 151964, “Interaction-Aware Skeleton-Based Action Recognition Using a Dual-Person Spatial-Temporal Graph Convolutional Network” by Weiguo Lai and colleagues.
+Companion guide for PeerJ manuscript, “Interaction-Aware Skeleton-Based Action Recognition Using a Dual-Person Spatial-Temporal Graph Convolutional Network” by Weiguo Lai and colleagues.
 
 ## Description
 
