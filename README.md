@@ -8,7 +8,7 @@ The model assigns one of 51 action labels to an annotated clip. It represents tw
 
 ## Code information
 
-Use [Zenodo v1.0.0](https://doi.org/10.5281/zenodo.23879322) or the [matching GitHub tag](https://github.com/Research-Group-Ai/DP_ST_GCN_Python/tree/v1.0.0). Extract the ZIP and open a terminal in the directory containing train.py. The commands below target this specific release.
+Use Zenodo v1.1.0 or the [matching GitHub tag](https://github.com/Research-Group-Ai/DP_ST_GCN_Python/tree/v1.0.0). Extract the ZIP and open a terminal in the directory containing train.py. The commands below target this specific release.
 
 | File | Role |
 | --- | --- |
