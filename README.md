@@ -1,154 +1,129 @@
-# DP-ST-GCN: Dual-Person Skeleton Action Recognition
+# DP-ST-GCN for interaction-aware skeleton-based action recognition
 
-A PyTorch implementation of the methodology in **Interaction-Aware Skeleton-Based Action Recognition Using a Dual-Person Spatial-Temporal Graph Convolutional Network**.
+Companion guide for PeerJ manuscript 151964, “Interaction-Aware Skeleton-Based Action Recognition Using a Dual-Person Spatial-Temporal Graph Convolutional Network” by Weiguo Lai and colleagues.
 
+## Description
 
-## Included
+The model assigns one of 51 action labels to an annotated clip. It represents two people as a single graph of 50 joints with nine cross-person edges. The comparison model processes each person separately and combines the predictions. This workflow assumes known action boundaries.
 
-- Fixed 25-node or 50-node symmetric normalized skeleton graphs.
-- Six spatial-temporal blocks: `3 → 64 → 64 → 128 → 128 → 256 → 256`; temporal kernel 9; stride 2 in blocks 3 and 5.
-- Temporal attention: `256 → 64 → 1`, softmax over time, weighted pooling, dropout and 51-class head.
-- Joint, bone, joint-motion and bone-motion representations.
-- Shared-backbone independent-person baseline with elementwise max of person logits.
-- Unified dual-person model and an additional same-size graph without cross-person edges.
-- Missing-aware normalization, uniform resampling and synchronized augmentation.
-- Adam, cosine schedule, inverse-square-root class weights, label smoothing, CUDA AMP and early stopping.
-- Probability fusion with validation-only lambda selection.
-- Prediction archives, macro/per-class metrics, confusion matrices, attention plots, partial-observation evaluation and direct single/two-stream timing.
-- Split leakage checks, unit tests and a GitHub Actions CPU workflow.
+## Code information
 
-## Installation
+Use [Zenodo v1.0.0](https://doi.org/10.5281/zenodo.23879322) or the [matching GitHub tag](https://github.com/Research-Group-Ai/DP_ST_GCN_Python/tree/v1.0.0). Extract the ZIP and open a terminal in the directory containing train.py. The commands below target this specific release.
 
-Use Python 3.10–3.12. From the repository root:
+| File | Role |
+| --- | --- |
+| dataset.py and features.py | Read a CSV manifest, load clips, sample frames, normalize coordinates and construct feature streams |
+| graph.py and model.py | Define graph connections, the dual-person model and the independent baseline |
+| train.py | Fit one stream and save the best validation checkpoint and epoch history |
+| evaluate.py | Generate class probabilities, predictions, labels, attention and a confusion matrix |
+| fusion.py | Select a joint-stream weight using paired validation predictions |
+| partial_observation.py and benchmark.py | Support partial-clip and computational efficiency analyses |
+| plots.py, plot_all_figures.py and plot_architecture.py | Provide plotting utilities |
+
+## Requirements and setup
+
+The archive lists NumPy >=1.24, PyTorch >=2.2, scikit-learn >=1.3 and Matplotlib >=3.7. The following example uses Python 3.10 on Linux and a newer PyTorch version for the torch.amp.GradScaler interface. Run these commands from the extracted source directory.
 
 ```bash
-python -m venv .venv
-# Linux/macOS:
+python3.10 -m venv .venv
 source .venv/bin/activate
-# Windows PowerShell alternative: .venv\Scripts\Activate.ps1
+python -m pip install "numpy==1.26.4" "torch==2.4.1" -r requirements.txt
+python -m pip check
+python -c "import torch; print(torch.__version__, torch.cuda.is_available()); print(torch.amp.GradScaler)"
+python train.py --help
+python -m pip freeze > environment.txt
 ```
 
-Install an appropriate PyTorch build for your machine. For a CPU demonstration:
+Training selects CUDA when available and otherwise uses the CPU. The paper reports Ubuntu 22.04, an RTX 3090 with 24 GB VRAM, 32 GB RAM, CUDA 11.8 and cuDNN 8.7. See the version differences below.
+
+## Dataset information and preparation
+
+Use the [PKU-MMD project resources](https://github.com/STRUCT002/PKUMMD/blob/master/index.html) to obtain skeleton sequences, action annotations and the corresponding cross-subject partition. Record the phase and file versions. The Python loader expects prepared clips, not continuous recordings. The study-specific manifest is not included in this guide.
+
+1. Match each recording to its annotations. Assign recordings to train or val according to the study's cross-subject partition before cutting clips. Verify that the subject sets are disjoint. Keep an audit table of recording ID, subject, frame bounds, action ID and split.
+2. Extract each labeled interval according to the annotation file's frame numbering and end-point convention. Preserve tracking order. Store XYZ coordinates in an array of shape (T, 2, 25, 3) with T positive. Zero-fill absent people. Do not flatten the person and joint axes before loading.
+3. Map the 51 classes consistently to integers 0 through 50. Subtract one only for source labels numbered 1 through 51. Exclude background intervals. Save one array per interval as .npy or .npz with the key skeleton.
+4. Create manifest.csv in the source directory. Resolve clip paths relative to this CSV. These example rows illustrate the format. Replace them with the full partition.
+
+```csv
+path,label,split
+clips/a001.npy,0,train
+clips/b002.npz,12,val
+```
+
+For example, given a prepared NumPy array named clip, use the following Python statements to save the first example file.
+
+```python
+from pathlib import Path
+import numpy as np
+Path("clips").mkdir(exist_ok=True)
+np.save("clips/a001.npy", np.asarray(clip, dtype=np.float32))
+```
+
+## Usage instructions
+
+Check the manifest and load one example per split before training.
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e .
-python -m unittest discover -s tests -v
+python - <<'PY'
+from dataset import SkeletonDataset
+import torch
+for split in ("train", "val"):
+    ds = SkeletonDataset("manifest.csv", split, "joint")
+    x, y = ds[0]
+    assert 0 <= y < 51 and torch.isfinite(x).all()
+    print(split, len(ds), tuple(x.shape), y)
+PY
 ```
 
-This reconstruction uses the modern `torch.amp` API and declares PyTorch >=2.3. It does not claim to recreate the manuscript's PyTorch 2.1/CUDA 11.8 environment. For exact archival reproduction, freeze a validated environment and record your GPU/runtime versions.
-
-## Quick smoke test (artificial data)
+Train and evaluate the joint and bone streams separately. Keep the manifest unchanged so the prediction rows correspond to identical clips.
 
 ```bash
-python scripts/make_demo.py
-python scripts/train.py --manifest data/demo/manifest.json --config configs/demo.json --stream joint --output outputs/demo_joint --device cpu
-python scripts/evaluate.py --manifest data/demo/manifest.json --checkpoint outputs/demo_joint/best.pt --output outputs/demo_eval --device cpu
-python scripts/plot_results.py --predictions outputs/demo_eval/predictions.npz --output outputs/demo_plots
+set -e
+for stream in joint bone
+do
+  python train.py --manifest manifest.csv --stream "$stream" --epochs 80 --batch 64 --seed 42 --output "$stream.pt"
+  python evaluate.py --manifest manifest.csv --checkpoint "$stream.pt" --split val --output "$stream.npz"
+done
+python fusion.py --joint joint.npz --bone bone.npz --output fused.npz
+python train.py --manifest manifest.csv --stream joint --baseline --output baseline.pt
+python evaluate.py --manifest manifest.csv --checkpoint baseline.pt --split val --output baseline.npz
 ```
 
-The demo has all 51 labels but no meaningful learning task. It uses only 20 sampled frames and one epoch for speed; real-data defaults use 100 frames. On machines with large CPU thread pools, set `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` before a small smoke test to reduce overhead.
-
-## Prepare real PKU-MMD data
-
-Obtain the dataset and official protocol files through the [PKU-MMD project](https://struct002.github.io/PKUMMD/). Confirm the release/phase and its cross-subject partition. The paper does not supply its actual split lists; this repository does not guess them or silently make a random clip-level split.
-
-Create `data/recordings.json`, with one entry per continuous recording/view:
-
-```json
-[
-  {
-    "skeleton": "raw/0001-L.skeleton",
-    "labels": "raw/0001-L.label",
-    "recording": "0001",
-    "subjects": ["ACTUAL_SUBJECT_ID_A", "ACTUAL_SUBJECT_ID_B"],
-    "split": "train"
-  }
-]
-```
-
-Paths are relative to `recordings.json`. Enter actual participant IDs, including both people in interactions. `recording` must identify the source event shared by its different camera views; all views and clips from that event stay in one split. Provide all train/validation/test entries. The code rejects overlapping subject IDs or source recordings across splits. These checks validate the metadata you supply; they cannot establish that invented or incorrect metadata match the official protocol.
-
-Each skeleton row must contain 150 numeric values arranged as person-major, joint-major XYZ, reshaped into `(frames,2,25,3)`. Confirm layout and joint indexing against your release. Label rows must contain `class,start,end,confidence`; the converter accepts comma- or whitespace-separated values. Original class IDs are assumed 1–51 and converted to 0–50. Endpoints are treated as inclusive. Explicitly choose the actual zero- or one-based frame convention:
+For motion experiments repeat the loop with joint_motion and bone_motion. Preserve the .pt.history.json files. Compare the joint model with baseline.npz separately from the fused result. Check the selected weight and accuracy with the following command.
 
 ```bash
-python scripts/prepare_data.py --recordings data/recordings.json --output data/processed --frame-base 1 --minimum-confidence 1
+python - <<'PY'
+import numpy as np
+with np.load("fused.npz") as f:
+    assert f["probs"].shape == (len(f["labels"]), 51)
+    print("Joint weight", float(f["joint_weight"]))
+    print("Validation accuracy (%)", 100 * (f["pred"] == f["labels"]).mean())
+PY
 ```
 
-The resulting manifest points to variable-length `.npy` clips. If you already have clips, create that same manifest schema directly. Do not redistribute dataset files in this code repository.
+## Methodology and interpretation
 
-## Verify protocol settings
+The paper samples 100 frames per clip, centers both people on the first person's spine base and scales coordinates using that person's spine-to-neck distance. Bone features are child minus parent coordinates. Training uses Adam with learning rate 0.001, weight decay 0.0005, cosine annealing, inverse-square-root class weights, label smoothing of 0.1 and early stopping after 12 epochs without improvement. Validation disables random augmentation.
 
-Before training real data, review `configs/model.json` and the implementation notes. Confirm:
+The fusion script tests joint weights from 0 to 1 in steps of 0.01, retaining the first maximum. The bone weight is one minus the joint weight. The manuscript reports 90.70% fused validation accuracy. This is a validation-tuned result, not an independent test estimate or a guaranteed output.
 
-- Dataset phase/release, official cross-subject split and validation/test role.
-- Joint ordering, coordinate layout, missing-value convention and frame indexing.
-- Exact nine cross-person pairs and normalization convention.
-- Maximum epoch count, random seed and augmentation/stream conventions.
+### Version differences affecting replication
 
-The provided nine cross joints are an **explicit provisional interpretation**, not recovered original settings. `protocol_verified` defaults to `false`; set it to `true` only after replacing or confirming those settings. Real-data training will otherwise stop with an explanation. Demo training is separately marked synthetic.
+| Setting | Manuscript | Archived v1.0.0 |
+| --- | --- | --- |
+| PyTorch | 2.1.0 | requirements.txt specifies >=2.2 |
+| Gaussian jitter | SD 0.01 on valid joints | SD 0.005 added to the full array |
+| Temporal masking | Five frames | Random width of 1–9 frames for 100-frame clips |
 
-## Train models
+The example commands use release defaults. The original split manifest, run configuration and training logs are needed to resolve these differences and establish exact numerical agreement. The guide does not certify an independent rerun.
 
-```bash
-python scripts/train.py --manifest data/processed/manifest.json --config configs/model.json --stream joint --mode dual --output outputs/dual_joint
-python scripts/train.py --manifest data/processed/manifest.json --config configs/model.json --stream bone --mode dual --output outputs/dual_bone
-python scripts/train.py --manifest data/processed/manifest.json --config configs/model.json --stream joint --mode single --output outputs/single_joint
-python scripts/train.py --manifest data/processed/manifest.json --config configs/model.json --stream joint --mode dual_no_cross --output outputs/dual_no_cross
-```
+## Citations
 
-Use `--stream joint_motion` or `--stream bone_motion` for motion experiments. Change and record the seed for repeated-run estimates. Class weights use training labels only. Validation accuracy selects the checkpoint; patience is 12 epochs. Class weights are normalized to mean one. Every class must occur in training. The default 100 maximum epochs is a new configurable choice because the paper does not specify it.
+- Lai W, Li J, Gao X, Lai P, Zhao C, Feng H. Interaction-Aware Skeleton-Based Action Recognition Using a Dual-Person Spatial-Temporal Graph Convolutional Network. PeerJ manuscript 151964.
+- Research Group (2026). DP-ST-GCN v1.0.0. Zenodo. https://doi.org/10.5281/zenodo.23879322
+- Liu C, Hu Y, Li Y, Song S, Liu J (2017). PKU-MMD: A Large Scale Benchmark for Continuous Multi-Modal Human Action Understanding. https://arxiv.org/abs/1703.07475
 
-The no-cross model retains 50 nodes while removing interaction edges; it is an additional suggested control, not a claim that the manuscript reported this experiment. The single-versus-dual comparison changes graph layout and prediction pooling and does not isolate interaction edges alone.
+## License and contribution guidelines
 
-## Evaluate and fuse
-
-```bash
-python scripts/evaluate.py --checkpoint outputs/dual_joint/best.pt --manifest data/processed/manifest.json --split val --output outputs/val_joint
-python scripts/evaluate.py --checkpoint outputs/dual_bone/best.pt --manifest data/processed/manifest.json --split val --output outputs/val_bone
-python scripts/fuse.py --joint outputs/val_joint/predictions.npz --bone outputs/val_bone/predictions.npz --select-on-validation --output outputs/val_fused
-```
-
-The fusion script aligns clip IDs and verifies labels, graph mode and observation fraction. It searches joint weight lambda from 0 to 1 in steps of 0.01, breaking ties toward the smallest lambda. This grid is an implementation choice. Outputs from the tuning set remain **validation results**, not an independent estimate.
-
-For an untouched test partition, first evaluate both checkpoints using `--split test`, then apply the fixed validation weight:
-
-```bash
-python scripts/fuse.py --joint outputs/test_joint/predictions.npz --bone outputs/test_bone/predictions.npz --lambda-file outputs/val_fused/fusion_weight.json --output outputs/test_fused
-```
-
-If you use the official held-out set for checkpoint/lambda selection, label it validation; do not subsequently call its results independent test performance. A separate subject-disjoint validation subset of official training subjects is a defensible new protocol but would differ from unspecified original settings. Preserve that distinction in reporting.
-
-## Attention, prefixes and timing
-
-```bash
-python scripts/plot_results.py --predictions outputs/val_joint/predictions.npz --output outputs/plots
-python scripts/partial_observation.py --checkpoint outputs/dual_joint/best.pt --manifest data/processed/manifest.json --split val --output outputs/prefix_joint --device cpu
-python scripts/benchmark.py --checkpoint outputs/dual_joint/best.pt --device cpu --output outputs/timing_joint.json
-python scripts/benchmark.py --checkpoint outputs/dual_joint/best.pt --bone-checkpoint outputs/dual_bone/best.pt --joint-weight 0.5 --device cpu --output outputs/timing_fused.json
-```
-
-Prefixes are truncated before normalization and resampling so future frames cannot affect the observed input. These experiments assume known action boundaries and are not online onset detection. For fused prefixes, evaluate each stream at the same fraction and apply the saved validation lambda with `fuse.py`; never retune on each test prefix.
-
-Attention corresponds to temporally downsampled backbone positions, not an explanation of causal frame importance. Classwise attention arrays are exported; interaction-class IDs must be verified rather than guessed. Evaluation timing is batched amortized model time. `benchmark.py` reports direct batch-1 timings, including both forwards and probability fusion when two checkpoints are supplied. Both exclude skeleton estimation, preprocessing, device transfers and acquisition. They are not robot end-to-end latency.
-
-## Repository structure
-
-| Path | Purpose |
-|---|---|
-| `dpstgcn/graph.py` | Anatomy tree and normalized graph |
-| `dpstgcn/preprocess.py` | Normalization, augmentation and streams |
-| `dpstgcn/model.py` | Backbone, attention and independent-person baseline |
-| `dpstgcn/data.py` | Dataset loader and leakage checks |
-| `scripts/prepare_data.py` | Segmentation and manifest creation |
-| `scripts/train.py` | Training and checkpoint selection |
-| `scripts/evaluate.py` | Predictions, metrics and attention |
-| `scripts/fuse.py` | Validation selection and fixed-weight fusion |
-| `scripts/partial_observation.py` | Prefix evaluation sweep |
-| `scripts/plot_results.py` | Attention and confusion plots |
-| `scripts/benchmark.py` | Single/two-stream batch-1 timing |
-| `tests/` | Graph, preprocessing, model and leakage checks |
-
-Generated checkpoints contain local training state. Load only trusted checkpoints. Predictions and participant metadata remain local by default. No software license is assigned; the authors should select a license and add final manuscript citation details before inviting reuse. Do not claim this repository is official author code unless the authors adopt and validate it.
-
-Suggested GitHub repository name: **`dp-st-gcn-interaction-recognition`**. Upload the extracted directory's contents, including hidden `.github/` and `.gitignore`, while leaving real datasets and generated outputs out. No training weights or research results are bundled.
+Zenodo lists [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) for this release. Credit the creators, link the license and identify changes. PKU-MMD is separately distributed under its provider's terms. Report problems through [GitHub Issues](https://github.com/Research-Group-Ai/DP_ST_GCN_Python/issues) with the release tag, environment, command and error message. For proposed changes, include a minimal test and describe any effect on preprocessing or evaluation. Avoid attaching restricted participant data.
